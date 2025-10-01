@@ -1,0 +1,151 @@
+name: Test and Publish Release (Production)
+
+on:
+  pull_request:
+    types: [opened, synchronize, closed]
+    branches: [ master, main ]
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        go-version: [ '1.20', '1.21', '1.22' ]
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Go ${{ matrix.go-version }}
+        uses: actions/setup-go@v4
+        with:
+          go-version: ${{ matrix.go-version }}
+      
+      - name: Install dependencies
+        run: |
+          go mod download
+          go mod verify
+      
+      - name: Run tests
+        run: |
+          go test -v -race ./...
+      
+      - name: Verify test results
+        run: |
+          if [ $? -ne 0 ]; then
+            echo "Tests failed!"
+            exit 1
+          fi
+          echo "All tests passed successfully"
+
+  publish-release:
+    name: Tag and Publish Release
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.event.action == 'closed' && github.event.pull_request.merged == true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Set up Go
+        uses: actions/setup-go@v4
+        with:
+          go-version: '1.22'
+      
+      - name: Get package version
+        id: version
+        run: |
+          VERSION=$(grep 'SDKVersion' constants.go | grep -oP '"\K[^"]+')
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Package version: $VERSION"
+      
+      - name: Check if tag exists
+        id: check_tag
+        run: |
+          if git rev-parse "v${{ steps.version.outputs.version }}" >/dev/null 2>&1; then
+            echo "exists=true" >> $GITHUB_OUTPUT
+            echo "Tag v${{ steps.version.outputs.version }} already exists"
+          else
+            echo "exists=false" >> $GITHUB_OUTPUT
+            echo "Tag v${{ steps.version.outputs.version }} does not exist, will create"
+          fi
+      
+      - name: Create and push Git tag
+        if: steps.check_tag.outputs.exists == 'false'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "v${{ steps.version.outputs.version }}" -m "Release v${{ steps.version.outputs.version }}"
+          git push origin "v${{ steps.version.outputs.version }}"
+      
+      - name: Generate changelog
+        id: changelog
+        run: |
+          if [ -f "CHANGELOG.md" ]; then
+            echo "Changelog file exists"
+          else
+            echo "No CHANGELOG.md found, will use default message"
+          fi
+      
+      - name: Create GitHub Release
+        if: steps.check_tag.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: Release v${{ steps.version.outputs.version }}
+          body: |
+            ## FeatureFlagsHQ Go SDK v${{ steps.version.outputs.version }}
+            
+            ### Installation
+            ```bash
+            go get github.com/${{ github.repository }}@v${{ steps.version.outputs.version }}
+            ```
+            
+            ### Changes
+            See the [CHANGELOG](CHANGELOG.md) for detailed changes.
+            
+            ### Documentation
+            Full documentation available at: https://pkg.go.dev/github.com/${{ github.repository }}@v${{ steps.version.outputs.version }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+      
+      - name: Trigger pkg.go.dev update
+        if: steps.check_tag.outputs.exists == 'false'
+        run: |
+          echo "Triggering pkg.go.dev to fetch the new version..."
+          curl -i "https://proxy.golang.org/github.com/${{ github.repository }}/@v/v${{ steps.version.outputs.version }}.info" || true
+          sleep 5
+          curl -i "https://sum.golang.org/lookup/github.com/${{ github.repository }}@v${{ steps.version.outputs.version }}" || true
+      
+      - name: Report Publication Success
+        if: steps.check_tag.outputs.exists == 'false'
+        run: |
+          echo "=========================================="
+          echo "Successfully published version v${{ steps.version.outputs.version }}"
+          echo "=========================================="
+          echo ""
+          echo "Install with:"
+          echo "  go get github.com/${{ github.repository }}@v${{ steps.version.outputs.version }}"
+          echo ""
+          echo "Documentation:"
+          echo "  https://pkg.go.dev/github.com/${{ github.repository }}@v${{ steps.version.outputs.version }}"
+          echo ""
+          echo "Release page:"
+          echo "  https://github.com/${{ github.repository }}/releases/tag/v${{ steps.version.outputs.version }}"
+          echo ""
+      
+      - name: Report Skipped (Tag Exists)
+        if: steps.check_tag.outputs.exists == 'true'
+        run: |
+          echo "=========================================="
+          echo "Tag v${{ steps.version.outputs.version }} already exists"
+          echo "=========================================="
+          echo ""
+          echo "Skipping release creation. If you want to create a new release:"
+          echo "1. Update the version in constants.go"
+          echo "2. Create a new PR to master/main"
+          echo ""
